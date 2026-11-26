@@ -1228,7 +1228,7 @@ function showToast(msg, type="") {
 
 // ── 수정모드 ──
 // 코드에는 SHA-256 해시만 저장 (원본 비밀번호 비공개)
-const EDIT_PW_HASH = "6f9288184c62c08b3f99e92488ec70c3e0c7343522d083aeb113ff0e8e900b3f";
+const EDIT_PW_HASH = "42dabab6ed12538f37062d35fcdd0009fe9e70a24c8b73cabbef6a5b999686c3";
 
 async function sha256(str) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
