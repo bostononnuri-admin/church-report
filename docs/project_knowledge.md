@@ -300,7 +300,7 @@ border: none;
 
 ## 배포 방법
 
-(2026-10-31부터 로컬 저장소 `/Users/bostononnuri/Claude Code/예배 출석 보고 시스템`에서 Claude Code로 작업. 상세 절차는 `CLAUDE.md` "배포 절차".)
+(2026-10-31부터 로컬 저장소에서 Claude Code로 작업. 현재 경로 `/Users/bostononnuri/Claude Code/church-report` — 2026-12-05에 폴더 이름을 「예배 출석 보고 시스템」에서 영문으로 바꿈. 상세 절차는 `CLAUDE.md` "배포 절차".)
 
 ### GitHub Pages (index.html, docs/)
 1. 사용자 승인 → `git add` → `git commit` → `git push` (main 브랜치 루트의 `index.html`·`logo.jpg`가 서빙됨)
