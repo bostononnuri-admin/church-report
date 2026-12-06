@@ -25,6 +25,178 @@ function toLocalMidnight(d) {
   return new Date(d.getFullYear(), d.getMonth(), d.getDate());
 }
 
+// ── 여러 형식의 날짜 값 → 로컬 자정 Date (헌금내역 Offerings 파일 전용) ──
+// 헌금 프로그램이 내보낸 파일의 날짜 칸이 달마다 다르게 들어온다:
+//   2026-10: 진짜 날짜 셀(Date 객체) / 2026-11: "11/01/2026" 같은 글자(문자열)
+// parseLocalDate는 "YYYY-MM-DD"만 읽으므로 글자로 된 미국식 날짜는 전부 건너뛰어 헌금 칸이 비었다.
+// 지원 형식 (읽지 못하면 Invalid Date → 호출부의 isNaN 검사로 건너뜀):
+//   · Date 객체
+//   · 연-월-일   : 2026-11-01 / 2026/11/1 / 2026.11.01 (뒤에 시간이 붙어도 됨)
+//   · 월/일/연   : 11/01/2026 / 11/1/2026 / 11-01-2026 / 11.01.26 (미국식. 앞 숫자가 12보다 크면 일/월/연으로 해석)
+//   · 한글       : 2026년 11월 1일
+//   · 엑셀 날짜 일련번호 : 46327 (숫자 또는 숫자 글자)
+// new Date("문자열") 은 쓰지 않는다(UTC 해석으로 하루 밀림) — 항상 new Date(y, m-1, d).
+function parseFlexDate(v) {
+  var BAD = new Date(NaN);
+  if (v instanceof Date) return isNaN(v.getTime()) ? BAD : toLocalMidnight(v);
+
+  function fromSerial(n) {            // 엑셀 일련번호: 1899-12-30 기준 일수
+    if (!(n >= 20000 && n <= 80000)) return BAD;   // 1954~2119년 범위만 날짜로 인정
+    return new Date(1899, 11, 30 + Math.floor(n));
+  }
+  if (typeof v === "number") return fromSerial(v);
+
+  var s = String(v === null || v === undefined ? "" : v).trim();
+  var SEP = "\\s*[-\\/.]\\s*";
+  var y, m, d, mt;
+
+  if ((mt = s.match(new RegExp("^(\\d{4})" + SEP + "(\\d{1,2})" + SEP + "(\\d{1,2})(?!\\d)")))) {
+    y = +mt[1]; m = +mt[2]; d = +mt[3];
+  } else if ((mt = s.match(new RegExp("^(\\d{1,2})" + SEP + "(\\d{1,2})" + SEP + "(\\d{4}|\\d{2})(?!\\d)")))) {
+    m = +mt[1]; d = +mt[2]; y = +mt[3];
+    if (mt[3].length === 2) y += 2000;
+    if (m > 12 && d <= 12) { var t = m; m = d; d = t; }   // 30/11/2026 처럼 일이 먼저 온 경우
+  } else if ((mt = s.match(/^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일/))) {
+    y = +mt[1]; m = +mt[2]; d = +mt[3];
+  } else if (/^\d{5}(\.\d+)?$/.test(s)) {
+    return fromSerial(parseFloat(s));
+  } else {
+    return BAD;
+  }
+
+  var dt = new Date(y, m - 1, d);
+  // 13월·32일 같은 없는 날짜는 자동으로 다음 달로 넘어가므로, 넘어갔으면 잘못된 값으로 처리
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return BAD;
+  return dt;
+}
+
+// ===================================================
+// 헌금내역(Offerings) 파일 읽기 — OMA 월간보고서용
+// 칸을 "몇 번째 칸"이 아니라 "제목"으로 찾는다.
+//   배경: 2026-10부터 헌금 프로그램이 '내부 (카페테리아)' 칸을 추가하고 '건축'을 앞으로 옮기면서
+//         위치 기준이던 옛 코드가 '기타' 칸을 조용히 빠뜨렸다(10월 보고서 $79.50 누락).
+//   분류 규칙 (사용자 결정 2026-12-06):
+//     일반헌금(gen)  = 주일 + 십일조 + 감사
+//     목적헌금(pur)  = 선교작정 + 일반선교 + 비전헌금
+//     온라인수수료(fee) = 온라인수수료 (음수 그대로 → Net 계산에 사용)
+//     제외(skip)     = 렌트/관리비
+//     그 외 헌금(oth) = 위에 해당하지 않는 나머지 금액 칸 전부 (새 헌금 항목이 생겨도 자동 포함)
+//   금액 칸의 범위: '예배' 다음 칸부터, 제목이 빈 칸 또는 요약 칸(CASH·CHECK·총계)이 나오기 직전까지.
+//     그 뒤(CASH·CHECK·총계 구역)는 같은 돈을 결제수단별로 다시 적은 것이라 더하지 않는다.
+// ===================================================
+var OF_GROUPS = {
+  gen:  ["주일", "십일조", "감사"],
+  pur:  ["선교작정", "일반선교", "비전헌금"],
+  fee:  ["온라인수수료"],
+  skip: ["렌트/관리비"]
+};
+var OF_SUMMARY_HDRS = ["cash", "check", "총계", "합계"];   // 금액 칸 구역의 끝을 알리는 요약 칸 제목
+
+// 칸 제목 정리: 괄호 설명·띄어쓰기 제거, 영문 소문자, 끝의 "헌금" 제거
+//   "선교작정 (PLEDGED)" → "선교작정" / "비전헌금" → "비전" / "주일 헌금" → "주일"
+function ofNormHdr(v) {
+  return String(v === null || v === undefined ? "" : v)
+    .replace(/[\(（][^\)）]*[\)）]/g, "").replace(/\s/g, "").toLowerCase().replace(/헌금$/, "");
+}
+
+// 화면(HTML)에 넣을 글자 안전 처리 — 파일에서 읽은 칸 제목 등을 완료 화면에 보여줄 때 사용
+function htmlEsc(s) {
+  return String(s === null || s === undefined ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+
+// 금액 값 → 숫자. 숫자 셀은 그대로, 글자("2,210.00", "$1,150", "(97.31)")도 읽는다. 못 읽으면 0.
+function ofNum(v) {
+  if (typeof v === "number") return isNaN(v) ? 0 : v;
+  if (v instanceof Date) return 0;
+  var s = String(v === null || v === undefined ? "" : v).replace(/[\s,$₩]/g, "");
+  if (s === "") return 0;
+  var neg = /^\(.*\)$/.test(s);
+  if (neg) s = s.slice(1, -1);
+  var n = Number(s);
+  return isNaN(n) ? 0 : (neg ? -n : n);
+}
+
+// 제목 줄 → 칸별 분류표
+//   kind[c]  : "gen" | "pur" | "fee" | "skip" | "oth" | "" (안 쓰는 칸)
+//   names    : 분류별 실제 칸 제목 목록 (확인용 화면·범례에 그대로 보여줌)
+//   totalCol : 파일의 줄별 '총계' 칸 번호 (검산용, 없으면 -1)
+//   missing  : 찾지 못한 필수 제목 (일반·목적·수수료)
+function classifyOfferColumns(hdrRow) {
+  var kind = [], names = { gen: [], pur: [], fee: [], skip: [], oth: [] };
+  var found = {}, totalCol = -1, ended = false;
+  for (var c = 2; c < hdrRow.length; c++) {
+    var raw = String(hdrRow[c] === null || hdrRow[c] === undefined ? "" : hdrRow[c]).trim();
+    var hn  = ofNormHdr(raw);
+    kind[c] = "";
+    if (hn === "총계") totalCol = c;
+    if (hn === "" || OF_SUMMARY_HDRS.indexOf(hn) >= 0) { ended = true; continue; }
+    if (ended) continue;                       // 요약 구역 뒤의 칸은 쓰지 않음
+    var k = "oth";
+    for (var g in OF_GROUPS) {
+      for (var j = 0; j < OF_GROUPS[g].length; j++) {
+        if (ofNormHdr(OF_GROUPS[g][j]) === hn) { k = g; found[OF_GROUPS[g][j]] = true; }
+      }
+    }
+    kind[c] = k;
+    names[k].push(raw);
+  }
+  var missing = [];
+  ["gen", "pur", "fee"].forEach(function(g) {
+    OF_GROUPS[g].forEach(function(n) { if (!found[n]) missing.push(n); });
+  });
+  return { kind: kind, names: names, totalCol: totalCol, missing: missing };
+}
+
+// 데이터 줄 → 주차별 합계
+//   byWeek[w] = { gen, pur, oth, fee }
+//   usedRows  : 해당 월로 읽은 줄 수 (0이면 날짜를 못 읽은 것)
+//   calcTotal : 읽은 줄의 금액 칸 합계(렌트/관리비 포함) — 파일 '총계' 칸과 맞아야 정상
+//   fileTotal : 같은 줄들의 파일 '총계' 칸 합계 (총계 칸이 없으면 null)
+//   badRows   : 줄 단위로 총계가 안 맞는 줄 번호(시트 기준, 최대 5개)
+//   sampleDate: 날짜를 못 읽은 첫 값 (오류 안내용)
+function sumOfferRows(ofData, hdrIdx, cls, year, month, getWeekNum, numWeeks) {
+  var byWeek = {};
+  for (var w = 1; w <= numWeeks; w++) byWeek[w] = { gen: 0, pur: 0, oth: 0, fee: 0 };
+  var usedRows = 0, calcTotal = 0, fileTotal = 0, hasFileTotal = false, badRows = [], sampleDate = null;
+
+  for (var i = hdrIdx + 1; i < ofData.length; i++) {
+    var r   = ofData[i];
+    var dv  = r[0];
+    var lbl = String(r[1] === null || r[1] === undefined ? "" : r[1]).trim();
+    if (dv === "" || dv === null || dv === undefined || lbl === "총계" || lbl === "") continue;
+    var d = parseFlexDate(dv);   // 날짜 셀·글자("11/01/2026") 모두 인식
+    if (isNaN(d.getTime())) { if (sampleDate === null) sampleDate = String(dv); continue; }
+    if (d.getFullYear() !== year || d.getMonth() + 1 !== month) continue;
+
+    var wk = getWeekNum(d);
+    if (!wk || wk < 1 || wk > numWeeks) continue;
+    usedRows++;
+
+    var rowSum = 0;
+    for (var c = 2; c < r.length; c++) {
+      var k = cls.kind[c];
+      if (!k) continue;
+      var amt = ofNum(r[c]);
+      if (!amt) continue;
+      rowSum += amt;
+      if (k !== "skip") byWeek[wk][k] += amt;
+    }
+    calcTotal += rowSum;
+
+    if (cls.totalCol >= 0) {
+      var ft = ofNum(r[cls.totalCol]);
+      hasFileTotal = true;
+      fileTotal += ft;
+      if (Math.abs(ft - rowSum) > 0.005 && badRows.length < 5) badRows.push(i + 1);
+    }
+  }
+  return {
+    byWeek: byWeek, usedRows: usedRows, calcTotal: calcTotal,
+    fileTotal: hasFileTotal ? fileTotal : null, badRows: badRows, sampleDate: sampleDate
+  };
+}
+
 // ── 날짜 객체 → "YYYY-MM-DD" (toISOString 금지: UTC 변환으로 하루 밀림) ──
 function fmtKey(d) {
   return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
@@ -112,7 +284,7 @@ function doGet(e) {
   var action = params.action || "";
 
   if (action === "ping") {
-    return jsonResponse({ success: true, message: "OK", version: "v7" });
+    return jsonResponse({ success: true, message: "OK", version: "v8" });
   }
   if (action === "login") {
     // 2026-11 v7: 주소(GET)로 비밀번호를 받던 옛 방식 중단 → 로그인은 doPost로만
@@ -617,11 +789,6 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
     var ofTmpMeta  = Drive.Files.insert(ofResource, ofFile.getBlob(), { convert: true });
     tmpIds.push(ofTmpMeta.id);
 
-    var offerByWeek = {};
-    for (var w = 1; w <= numWeeks; w++) {
-      offerByWeek[w] = { gen: 0, pur: 0, oth: 0, fee: 0 };
-    }
-
     var ofTmpSS  = SpreadsheetApp.openById(ofTmpMeta.id);
     var ofSh     = ofTmpSS.getSheets()[0];
     var ofData   = ofSh.getDataRange().getValues();
@@ -633,29 +800,35 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
     }
     if (hdrIdx < 0) throw new Error("Offerings 파일에서 '날짜' 헤더를 찾을 수 없습니다.");
 
-    for (var i = hdrIdx + 1; i < ofData.length; i++) {
-      var r   = ofData[i];
-      var dv  = r[0];
-      var lbl = String(r[1] || "").trim();
-      if (!dv || lbl === "총계" || lbl === "") continue;
-      var d = dv instanceof Date ? toLocalMidnight(dv) : parseLocalDate(String(dv));
-      if (isNaN(d.getTime())) continue;
-      if (d.getFullYear() !== year || d.getMonth() + 1 !== month) continue;
+    // 칸을 제목으로 분류해서 주차별로 합산 (규칙은 파일 상단 "헌금내역(Offerings) 파일 읽기" 참고)
+    var ofCls = classifyOfferColumns(ofData[hdrIdx]);
+    var ofSum = sumOfferRows(ofData, hdrIdx, ofCls, year, month, getWeekNum, numWeeks);
+    var offerByWeek = ofSum.byWeek;
 
-      var wk = getWeekNum(d);
-      if (!wk || wk < 1 || wk > numWeeks) continue;
-      if (!offerByWeek[wk]) offerByWeek[wk] = { gen: 0, pur: 0, oth: 0, fee: 0 };
+    // 해당 월을 한 줄도 못 읽었으면 빈 보고서를 만들지 않고 멈춘다 (2026-11 사례: 날짜가 글자로 들어와 전부 건너뜀)
+    if (ofSum.usedRows === 0)
+      throw new Error(
+        "헌금 파일(" + ofFile.getName() + ")에서 " + year + "년 " + month + "월 날짜의 줄을 한 줄도 읽지 못했습니다.\n" +
+        (ofSum.sampleDate !== null
+          ? "읽지 못한 날짜 값 예: '" + ofSum.sampleDate + "' — 날짜 형식을 확인해주세요."
+          : "파일의 날짜가 다른 달이거나 내용이 비어 있는지 확인해주세요.")
+      );
 
-      // 일반헌금  = 주일(2) + 십일조(3) + 감사(4)
-      offerByWeek[wk].gen += (Number(r[2])||0) + (Number(r[3])||0) + (Number(r[4])||0);
-      // 목적헌금  = 선교작정(5) + 일반선교(7) + 비전헌금(8)
-      offerByWeek[wk].pur += (Number(r[5])||0) + (Number(r[7])||0) + (Number(r[8])||0);
-      // 그 외 헌금 = 절기(9)+지정(10)+순헌금(11)+회비(12)+내부(13)+기타(14)+건축(15)
-      offerByWeek[wk].oth +=
-        (Number(r[9])||0)+(Number(r[10])||0)+(Number(r[11])||0)+
-        (Number(r[12])||0)+(Number(r[13])||0)+(Number(r[14])||0)+(Number(r[15])||0);
-      // 온라인수수료(6) — 음수값 그대로
-      offerByWeek[wk].fee += Number(r[6]) || 0;
+    // 경고 모음 — 보고서는 만들되 완료 화면과 확인용 파일에 빨간 글씨로 보여준다
+    var ofWarn = [];
+    ofCls.missing.forEach(function(n) {
+      ofWarn.push("헌금 파일에서 '" + n + "' 칸 제목을 찾지 못했습니다. 이 항목은 0으로 계산됐고, 제목이 바뀐 것이라면 '그 외 헌금'에 들어갔을 수 있습니다.");
+    });
+    if (ofSum.fileTotal !== null && Math.abs(ofSum.fileTotal - ofSum.calcTotal) > 0.005) {
+      ofWarn.push(
+        "검산 불일치: 헌금 파일의 '총계' 칸 합계는 $" + ofSum.fileTotal.toFixed(2) +
+        "인데, 금액 칸을 더한 값은 $" + ofSum.calcTotal.toFixed(2) +
+        " 입니다 (차이 $" + (ofSum.fileTotal - ofSum.calcTotal).toFixed(2) + ")." +
+        (ofSum.badRows.length ? " 안 맞는 줄: " + ofSum.badRows.join(", ") + "행." : "") +
+        " 헌금 파일의 칸 구성이 바뀌었는지 확인해주세요."
+      );
+    } else if (ofSum.fileTotal === null) {
+      ofWarn.push("헌금 파일에 '총계' 칸이 없어 자동 검산을 하지 못했습니다.");
     }
 
     // ────────────────────────────────────────────
@@ -779,6 +952,8 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
     var C_PUR = "#82C991"; // 목적헌금  — 초록색
     var C_OTH = "#F4A572"; // 그 외 헌금 — 주황색
     var C_FEE = "#F28B8B"; // 온라인수수료 — 빨간색
+    var C_SKIP = "#CFCFCF"; // 렌트/관리비 — 회색 (보고서 제외)
+    var C_KIND = { gen: C_GEN, pur: C_PUR, oth: C_OTH, fee: C_FEE, skip: C_SKIP };
 
     // 데이터 행 순회: 먼저 주차 행 색상 → 그 위에 카테고리 셀 색상
     var maxCol = verSh.getLastColumn();
@@ -787,7 +962,7 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
       var vdv = vr[0];
       var vlb = String(vr[1] || "").trim();
       if (!vdv || vlb === "총계" || vlb === "") continue;
-      var vd  = vdv instanceof Date ? toLocalMidnight(vdv) : parseLocalDate(String(vdv));
+      var vd  = parseFlexDate(vdv);   // 본문 집계와 같은 날짜 인식 규칙
       if (isNaN(vd.getTime())) continue;
       if (vd.getFullYear() !== year || vd.getMonth() + 1 !== month) continue;
 
@@ -798,20 +973,10 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
       // ① 행 전체에 주차 배경색 적용
       verSh.getRange(vsr, 1, 1, maxCol).setBackground(wBg);
 
-      // ② 카테고리 해당 셀에 강조색 덮어쓰기
-      // 일반헌금: 주일(3), 십일조(4), 감사(5)
-      if (Number(vr[2])) verSh.getRange(vsr, 3).setBackground(C_GEN);
-      if (Number(vr[3])) verSh.getRange(vsr, 4).setBackground(C_GEN);
-      if (Number(vr[4])) verSh.getRange(vsr, 5).setBackground(C_GEN);
-      // 목적헌금: 선교작정(6), 일반선교(8), 비전헌금(9)
-      if (Number(vr[5])) verSh.getRange(vsr, 6).setBackground(C_PUR);
-      if (Number(vr[7])) verSh.getRange(vsr, 8).setBackground(C_PUR);
-      if (Number(vr[8])) verSh.getRange(vsr, 9).setBackground(C_PUR);
-      // 온라인수수료: (7)
-      if (Number(vr[6])) verSh.getRange(vsr, 7).setBackground(C_FEE);
-      // 그 외 헌금: 절기(10)~건축(16)
-      for (var vc = 9; vc <= 15; vc++) {
-        if (Number(vr[vc])) verSh.getRange(vsr, vc + 1).setBackground(C_OTH);
+      // ② 카테고리 해당 셀에 강조색 덮어쓰기 — 본문 집계와 같은 분류표(ofCls) 사용
+      for (var vc = 2; vc < vr.length; vc++) {
+        var vk = ofCls.kind[vc];
+        if (vk && ofNum(vr[vc])) verSh.getRange(vsr, vc + 1).setBackground(C_KIND[vk]);
       }
     }
 
@@ -825,10 +990,22 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
     }
     var legCat = legRow + 7;
     verSh.getRange(legCat, 1).setValue("[ 셀 색상 — 카테고리 구분 (행 색상 위에 표시) ]").setFontWeight("bold").setFontSize(11);
-    verSh.getRange(legCat+1, 1).setValue("■ 일반헌금   — 주일 + 십일조 + 감사").setBackground(C_GEN).setFontWeight("bold").setFontColor("#1A2440");
-    verSh.getRange(legCat+2, 1).setValue("■ 목적헌금   — 선교작정 + 일반선교 + 비전헌금").setBackground(C_PUR).setFontWeight("bold").setFontColor("#1A2440");
-    verSh.getRange(legCat+3, 1).setValue("■ 그 외 헌금 — 절기 + 지정 + 순헌금 + 회비 + 내부 + 기타 + 건축").setBackground(C_OTH).setFontWeight("bold").setFontColor("#1A2440");
-    verSh.getRange(legCat+4, 1).setValue("■ 온라인수수료").setBackground(C_FEE).setFontWeight("bold").setFontColor("#1A2440");
+    // 범례에는 이번 파일에서 실제로 그 분류에 들어간 칸 제목을 그대로 적는다 (새 칸이 생기면 여기서 바로 보임)
+    function legNames(k) { return ofCls.names[k].length ? ofCls.names[k].join(" + ") : "(해당 칸 없음)"; }
+    verSh.getRange(legCat+1, 1).setValue("■ 일반헌금   — " + legNames("gen")).setBackground(C_GEN).setFontWeight("bold").setFontColor("#1A2440");
+    verSh.getRange(legCat+2, 1).setValue("■ 목적헌금   — " + legNames("pur")).setBackground(C_PUR).setFontWeight("bold").setFontColor("#1A2440");
+    verSh.getRange(legCat+3, 1).setValue("■ 그 외 헌금 — " + legNames("oth")).setBackground(C_OTH).setFontWeight("bold").setFontColor("#1A2440");
+    verSh.getRange(legCat+4, 1).setValue("■ 온라인수수료 — " + legNames("fee")).setBackground(C_FEE).setFontWeight("bold").setFontColor("#1A2440");
+    verSh.getRange(legCat+5, 1).setValue("■ 보고서 제외 — " + legNames("skip")).setBackground(C_SKIP).setFontWeight("bold").setFontColor("#1A2440");
+    verSh.getRange(legCat+7, 1).setValue(
+      ofSum.fileTotal !== null
+        ? "[ 검산 ] 금액 칸 합계 $" + ofSum.calcTotal.toFixed(2) + " / 파일 '총계' 칸 합계 $" + ofSum.fileTotal.toFixed(2) +
+          (Math.abs(ofSum.fileTotal - ofSum.calcTotal) > 0.005 ? "  ← 불일치" : "  ← 일치")
+        : "[ 검산 ] 파일에 '총계' 칸이 없어 검산하지 못함"
+    ).setFontWeight("bold");
+    ofWarn.forEach(function(msg, wi) {
+      verSh.getRange(legCat + 8 + wi, 1).setValue("⚠️ " + msg).setFontColor("#C0392B").setFontWeight("bold");
+    });
 
     // ── 예배인원 확인 탭 ──
     var attVsh = verSS.insertSheet("예배인원 확인");
@@ -951,6 +1128,16 @@ function handleMonthlyReport(yearStr, monthStr, authorStr) {
       '<a class="btn" href="' + outFile.getUrl() + '" target="_blank">📂 월간보고서 열기</a>' +
       '<br><br>' +
       '<a class="btn" href="' + verSS.getUrl() + '" target="_blank" style="background:#2E7D32;">🔍 검증 파일 열기</a>' +
+      (ofWarn.length
+        ? '<div style="margin-top:16px;padding:12px;background:#FFF0F0;border:1px solid #E5A5A5;border-radius:10px;' +
+          'text-align:left;font-size:12px;line-height:1.6;color:#C0392B;"><b>⚠️ 확인이 필요합니다</b><br>' +
+          ofWarn.map(htmlEsc).join('<br>') + '</div>'
+        : '') +
+      '<p class="note" style="color:#556789;">' +
+        '헌금 ' + ofSum.usedRows + '줄 반영' +
+        (ofSum.fileTotal !== null && Math.abs(ofSum.fileTotal - ofSum.calcTotal) <= 0.005 ? ' · 파일 총계와 일치 ✔' : '') + '<br>' +
+        "'그 외 헌금'에 넣은 칸: " + htmlEsc(ofCls.names.oth.join(', ') || '없음') +
+      '</p>' +
       '<p class="note">' +
         year + '년 ' + month + '월 · ' + numWeeks + '주차 데이터<br>' +
         '검증 파일 저장 위치: ' + yearFolderName + '/확인용/<br>' +
